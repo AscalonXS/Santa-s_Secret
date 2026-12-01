@@ -40,5 +40,20 @@ class TestConnectionRegistry(unittest.TestCase):
         self.assertFalse(reg.send_to_conn("dead-1", {"v": 1, "action": "PING"})) 
 
 
+    def test_unbind_user_stops_pushes(self) -> None:
+        reg = ConnectionRegistry()
+        received: list[str] = []
+        reg.register_conn("c1", conn=object(), send_fn=received.append)
+        reg.bind_user("c1", 7)
+        reg.bind_room("c1", 3)
+
+        reg.unbind_user("c1")
+
+        self.assertEqual(reg.send_to_user(7, {"v": 1}), 0)
+        self.assertEqual(reg.broadcast_room(3, {"v": 1}), 0)
+        self.assertTrue(reg.send_to_conn("c1", {"v": 1})) 
+        self.assertEqual(len(received), 1)
+
+
 if __name__ == "__main__": 
     unittest.main() 

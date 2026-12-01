@@ -167,7 +167,7 @@ def _is_websocket_upgrade(path: str, headers: dict[str, str]) -> bool:
     return has_upgrade and has_connection_upgrade
     
 def handle_client(sock: socket.socket, addr: tuple[str, int] | None = None) -> None:
-    handled_off = False
+    handed_off = False
     try:
         try:
             head_bytes, leftover = _read_http_head(sock)

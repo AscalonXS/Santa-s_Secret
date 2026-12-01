@@ -10,6 +10,7 @@ import hashlib
 import importlib
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -111,7 +112,9 @@ class _SocketSender:
         self.lock = threading.Lock()
 
     def send(self, obj: dict[str, Any]) -> None:
-        raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+        self.send_text(json.dumps(obj, separators=(",", ":"), ensure_ascii=False))
+
+    def send_text(self, raw: str) -> None:
         with self.lock:
             self.sock.sendall(encode_frame(raw, 0x1))
 
@@ -133,7 +136,7 @@ def _install_registry_compatibility() -> Any:
     if instance is None and hasattr(module, "ConnectionRegistry"):
         instance = module.ConnectionRegistry()
         setattr(module, "_ws_registry_instance", instance)
-        for name in ("bind_user", "bind_room", "send_to_conn", "send_to_user", "broadcast_room"):
+        for name in ("bind_user", "unbind_user", "bind_room", "send_to_conn", "send_to_user", "broadcast_room"):
             setattr(module, name, getattr(instance, name))
     return module
 
@@ -191,7 +194,7 @@ def handle_upgrade(sock: socket.socket, headers: dict[str, str], leftover: bytes
         registry = _install_registry_compatibility()
         instance = getattr(registry, "_ws_registry_instance", None)
         if instance is not None and hasattr(instance, "register_conn"):
-            instance.register_conn(conn_id, sock, sender.send)
+            instance.register_conn(conn_id, sock, sender.send_text)
             registered = True
 
         _call_handler("on_connect", conn_id)
@@ -200,7 +203,7 @@ def handle_upgrade(sock: socket.socket, headers: dict[str, str], leftover: bytes
         last_activity = time.monotonic()
         next_ping = last_activity + PING_INTERVAL
         frame_sock = _BufferedSocket(sock, bytearray(leftover))
-        sock.settimeout(1.0)
+        sock.settimeout(DEAD_AFTER)
 
         while True:
             now = time.monotonic()
@@ -209,11 +212,15 @@ def handle_upgrade(sock: socket.socket, headers: dict[str, str], leftover: bytes
             if now >= next_ping:
                 sender.frame(os.urandom(4), 0x9)
                 next_ping = now + PING_INTERVAL
+            if not frame_sock.buffer:
+                readable, _, _ = select.select([sock], [], [], 1.0)
+                if not readable:
+                    continue
             try:
                 # The persistent adapter preserves any bytes beyond this frame.
                 fin, opcode, payload = read_frame(frame_sock)
             except socket.timeout:
-                continue
+                break
             except ConnectionError:
                 break
             except WebSocketError as exc:
