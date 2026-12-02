@@ -416,3 +416,139 @@ def get_messages_after(room_id: int, channel_key: str, after_seq: int,
             item["sender_name"] = row["display_name"]
         result.append(item)
     return result
+
+
+def get_message_by_client_id(sender_id: int,
+                             client_msg_id: str) -> dict | None:
+    row = get_conn().execute(
+        "SELECT room_id, channel_key, seq, ts FROM messages"
+        " WHERE sender_id = ? AND client_msg_id = ?",
+        (sender_id, client_msg_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def insert_message(room_id: int, channel_key: str, sender_id: int,
+                   iv: str | None, body: str,
+                   client_msg_id: str) -> tuple[int, str, bool]:
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute(
+            "SELECT seq, ts FROM messages"
+            " WHERE sender_id = ? AND client_msg_id = ?",
+            (sender_id, client_msg_id),
+        ).fetchone()
+        if row is not None:
+            conn.execute("COMMIT")
+            return row["seq"], row["ts"], True
+        seq = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages"
+            " WHERE room_id = ? AND channel_key = ?",
+            (room_id, channel_key),
+        ).fetchone()[0]
+        ts = now_iso()
+        conn.execute(
+            "INSERT INTO messages (room_id, channel_key, seq, sender_id, iv,"
+            " body, ts, client_msg_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (room_id, channel_key, seq, sender_id, iv, body, ts,
+             client_msg_id),
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return seq, ts, False
+
+
+def find_pair(room_id: int, user_id: int, my_role: str) -> dict | None:
+    if my_role == "SANTA":
+        me, peer = "santa_id", "recipient_id"
+    elif my_role == "RECIPIENT":
+        me, peer = "recipient_id", "santa_id"
+    else:
+        raise ValueError(my_role)
+    row = get_conn().execute(
+        "SELECT pair_key, " + peer + " AS peer_id FROM assignments"
+        " WHERE room_id = ? AND " + me + " = ?",
+        (room_id, user_id),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def draw_room(room_id: int, make_assignments) -> tuple[str, list[str]]:
+    conn = get_conn()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        room = conn.execute(
+            "SELECT drawn FROM rooms WHERE id = ?", (room_id,)
+        ).fetchone()
+        if room is None:
+            conn.execute("ROLLBACK")
+            return "not_found", []
+        if room["drawn"]:
+            conn.execute("ROLLBACK")
+            return "drawn", []
+        members = conn.execute(
+            "SELECT u.id, u.display_name, u.pubkey"
+            " FROM members m JOIN users u ON u.id = m.user_id"
+            " WHERE m.room_id = ? ORDER BY m.joined_at, m.rowid",
+            (room_id,),
+        ).fetchall()
+        if len(members) < 3:
+            conn.execute("ROLLBACK")
+            return "too_few", []
+        missing = [m["display_name"] for m in members if m["pubkey"] is None]
+        if missing:
+            conn.execute("ROLLBACK")
+            return "missing_keys", missing
+        for santa, recipient, pair_key in make_assignments(
+                [m["id"] for m in members]):
+            conn.execute(
+                "INSERT INTO assignments (room_id, santa_id, recipient_id,"
+                " pair_key) VALUES (?, ?, ?, ?)",
+                (room_id, santa, recipient, pair_key),
+            )
+        conn.execute("UPDATE rooms SET drawn = 1 WHERE id = ?", (room_id,))
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    return "ok", []
+
+
+def get_assignment(room_id: int, user_id: int) -> dict | None:
+    conn = get_conn()
+    given = conn.execute(
+        "SELECT a.pair_key, u.display_name, u.pubkey, m.gender,"
+        " m.wishlist_json, m.wishnot_json"
+        " FROM assignments a"
+        " JOIN users u ON u.id = a.recipient_id"
+        " JOIN members m ON m.room_id = a.room_id"
+        "  AND m.user_id = a.recipient_id"
+        " WHERE a.room_id = ? AND a.santa_id = ?",
+        (room_id, user_id),
+    ).fetchone()
+    received = conn.execute(
+        "SELECT a.pair_key, u.pubkey FROM assignments a"
+        " JOIN users u ON u.id = a.santa_id"
+        " WHERE a.room_id = ? AND a.recipient_id = ?",
+        (room_id, user_id),
+    ).fetchone()
+    if given is None or received is None:
+        return None
+    return {
+        "recipient": {
+            "display_name": given["display_name"],
+            "gender": given["gender"],
+            "wishlist": json.loads(given["wishlist_json"]),
+            "wishnot": json.loads(given["wishnot_json"]),
+        },
+        "recipient_pubkey": given["pubkey"],
+        "santa_pubkey": received["pubkey"],
+        "channels": {
+            "TO_RECIPIENT": given["pair_key"],
+            "TO_SANTA": received["pair_key"],
+        },
+    }

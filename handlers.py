@@ -10,12 +10,16 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
+import uuid
+from collections import deque
 from typing import Any, Callable, NamedTuple
 
 try:
-    from server import db
+    from server import db, draw
 except ImportError:
     import db
+    import draw
 
 
 registry = None
@@ -71,10 +75,22 @@ PBKDF2_MAX_ITERS = 10_000_000
 WRAPPED_MIN_BYTES = 16 + 16    
 WRAPPED_MAX_CHARS = 4096
 
+GROUP_TEXT_MAX_LEN = 1000
+CIPHERTEXT_MAX_CHARS = 4096
+CIPHERTEXT_MIN_BYTES = 1 + 16
+RATE_LIMIT_MESSAGES = 20
+RATE_LIMIT_WINDOW = 10.0
+PRIVATE_CHANNELS = {"TO_SANTA": ("RECIPIENT", "TO_RECIPIENT"),
+                    "TO_RECIPIENT": ("SANTA", "TO_SANTA")}
+
 _DUMMY_SALT = secrets.token_bytes(SALT_BYTES)
 
 _sessions: dict[str, dict] = {}
 _sessions_lock = threading.Lock()
+
+_clock = time.monotonic
+_sent_times: dict[int, deque] = {}
+_rate_lock = threading.Lock()
 
 
 
@@ -190,6 +206,39 @@ def wrapped_privkey_field(value: Any) -> dict:
     _b64_bytes(value.get("ciphertext"), min_len=WRAPPED_MIN_BYTES)
     int_field(PBKDF2_MIN_ITERS, PBKDF2_MAX_ITERS)(value.get("iters"))
     return {k: value[k] for k in ("salt", "iters", "iv", "ciphertext")}
+
+
+def client_msg_id_field(value: Any) -> str:
+    if not isinstance(value, str) or len(value) != 36:
+        raise ValueError
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        raise ValueError from None
+    if str(parsed) != value.lower():
+        raise ValueError
+    return value
+
+
+def group_text_field(value: Any) -> str:
+    value = str_field(1)(value)
+    if len(value) > GROUP_TEXT_MAX_LEN:
+        raise ProtocolError("TOO_LONG", "text is longer than 1000 characters.")
+    return value
+
+
+def iv_field(value: Any) -> str:
+    _b64_bytes(value, exact=KEY_IV_BYTES)
+    return value
+
+
+def ciphertext_field(value: Any) -> str:
+    if isinstance(value, str) and len(value) > CIPHERTEXT_MAX_CHARS:
+        raise ProtocolError("TOO_LONG",
+                            "ciphertext is longer than 4096 characters.")
+    _b64_bytes(value, min_len=CIPHERTEXT_MIN_BYTES,
+               max_chars=CIPHERTEXT_MAX_CHARS)
+    return value
 
 
 def str_list_field(max_items: int, max_len: int) -> Callable:
@@ -444,8 +493,115 @@ def _handle_set_profile(user_id, conn_id, req_id, args, msg) -> None:
     _reply(conn_id, req_id, "PROFILE_OK", room_id=args["room_id"])
 
 
-def _not_implemented(user_id, conn_id, req_id, args, msg) -> None:
-    raise ProtocolError("INTERNAL", "not implemented yet")
+def _check_rate_limit(user_id: int) -> None:
+    now = _clock()
+    with _rate_lock:
+        times = _sent_times.setdefault(user_id, deque())
+        while times and now - times[0] >= RATE_LIMIT_WINDOW:
+            times.popleft()
+        if len(times) >= RATE_LIMIT_MESSAGES:
+            raise ProtocolError("RATE_LIMITED",
+                                "Too many messages. Please wait a moment.")
+        times.append(now)
+
+
+def _ack(conn_id, req_id, client_msg_id, channel, seq, ts, duplicate):
+    _reply(conn_id, req_id, "CHAT_ACK", client_msg_id=client_msg_id,
+           channel=channel, seq=seq, ts=ts, duplicate=duplicate)
+
+
+def _ack_if_duplicate(conn_id, req_id, user_id, args, channel) -> bool:
+    old = db.get_message_by_client_id(user_id, args["client_msg_id"])
+    if old is None:
+        return False
+    _ack(conn_id, req_id, args["client_msg_id"], channel, old["seq"],
+         old["ts"], True)
+    return True
+
+
+def _handle_group_send(user_id, conn_id, req_id, args, msg) -> None:
+    room_id = args["room_id"]
+    _require_member(room_id, user_id)
+    if _ack_if_duplicate(conn_id, req_id, user_id, args, "GROUP"):
+        return
+    _check_rate_limit(user_id)
+    seq, ts, duplicate = db.insert_message(
+        room_id, "GROUP", user_id, None, args["text"], args["client_msg_id"])
+    _ack(conn_id, req_id, args["client_msg_id"], "GROUP", seq, ts, duplicate)
+    if duplicate:
+        return
+    sender_name = db.get_user_by_id(user_id)["display_name"]
+    for member in db.room_members(room_id):
+        if member["user_id"] != user_id:
+            _push_user(member["user_id"], {
+                "v": PROTOCOL_VERSION, "action": "GROUP_MSG",
+                "req_id": None, "room_id": room_id, "channel": "GROUP",
+                "seq": seq, "sender_name": sender_name,
+                "text": args["text"], "ts": ts, "mine": False,
+            })
+
+
+def _handle_chat_send(user_id, conn_id, req_id, args, msg) -> None:
+    room_id = args["room_id"]
+    channel = args["channel"]
+    room = _require_member(room_id, user_id)
+    if not room["drawn"]:
+        raise ProtocolError("NOT_DRAWN", "The draw has not happened yet.")
+    my_role, peer_channel = PRIVATE_CHANNELS[channel]
+    pair = db.find_pair(room_id, user_id, my_role)
+    if pair is None:
+        raise ProtocolError("NOT_DRAWN", "You have no partner in this room.")
+    if _ack_if_duplicate(conn_id, req_id, user_id, args, channel):
+        return
+    _check_rate_limit(user_id)
+    seq, ts, duplicate = db.insert_message(
+        room_id, pair["pair_key"], user_id, args["iv"], args["ciphertext"],
+        args["client_msg_id"])
+    _ack(conn_id, req_id, args["client_msg_id"], channel, seq, ts, duplicate)
+    if duplicate:
+        return
+    _push_user(pair["peer_id"], {
+        "v": PROTOCOL_VERSION, "action": "CHAT_MSG", "req_id": None,
+        "room_id": room_id, "channel": peer_channel, "seq": seq,
+        "iv": args["iv"], "ciphertext": args["ciphertext"], "ts": ts,
+        "mine": False,
+    })
+
+
+def _handle_draw(user_id, conn_id, req_id, args, msg) -> None:
+    room_id = args["room_id"]
+    room = _require_member(room_id, user_id)
+    if room["organizer_id"] != user_id:
+        raise ProtocolError("NOT_ORGANIZER", "Only the organizer can do this.")
+    status, missing = db.draw_room(room_id, draw.make_assignments)
+    if status == "drawn":
+        raise ProtocolError("ALREADY_DRAWN", "The draw is already done.")
+    if status == "too_few":
+        raise ProtocolError("NEED_MORE_PLAYERS",
+                            "At least 3 members are needed for the draw.")
+    if status == "missing_keys":
+        raise ProtocolError("MISSING_KEY",
+                            "Waiting for a chat key from: "
+                            + ", ".join(missing))
+    if status != "ok":
+        raise ProtocolError("ROOM_NOT_FOUND", "Room not found.")
+    _reply(conn_id, req_id, "DRAW_OK", drawn=True)
+    for member in db.room_members(room_id):
+        assignment = db.get_assignment(room_id, member["user_id"])
+        if assignment is not None:
+            _push_user(member["user_id"], {
+                "v": PROTOCOL_VERSION, "action": "ASSIGNMENT",
+                "req_id": None, "room_id": room_id, **assignment,
+            })
+
+
+def _handle_get_assignment(user_id, conn_id, req_id, args, msg) -> None:
+    room_id = args["room_id"]
+    room = _require_member(room_id, user_id)
+    assignment = db.get_assignment(room_id, user_id) if room["drawn"] else None
+    if assignment is None:
+        raise ProtocolError("NOT_DRAWN", "The draw has not happened yet.")
+    _reply(conn_id, req_id, "ASSIGNMENT", room_id=room_id, **assignment)
 
 
 
@@ -536,11 +692,25 @@ ACTIONS: dict[str, Action] = {
     )),
     "KEY_FETCH": Action(_handle_key_fetch),
 
-    "DRAW": Action(_not_implemented),
-    "GET_ASSIGNMENT": Action(_not_implemented),
+    "DRAW": Action(_handle_draw, (
+        ("room_id", int_field(1, ID_MAX)),
+    )),
+    "GET_ASSIGNMENT": Action(_handle_get_assignment, (
+        ("room_id", int_field(1, ID_MAX)),
+    )),
 
-    "GROUP_SEND": Action(_not_implemented),
-    "CHAT_SEND": Action(_not_implemented),
+    "GROUP_SEND": Action(_handle_group_send, (
+        ("room_id", int_field(1, ID_MAX)),
+        ("text", group_text_field),
+        ("client_msg_id", client_msg_id_field),
+    )),
+    "CHAT_SEND": Action(_handle_chat_send, (
+        ("room_id", int_field(1, ID_MAX)),
+        ("channel", choice_field(tuple(PRIVATE_CHANNELS))),
+        ("client_msg_id", client_msg_id_field),
+        ("iv", iv_field),
+        ("ciphertext", ciphertext_field),
+    )),
 
     "SYNC": Action(_forward_sync),
 }
