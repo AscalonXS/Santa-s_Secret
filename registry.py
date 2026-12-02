@@ -46,6 +46,20 @@ class ConnectionRegistry:
             client.user_id = user_id
             self._user_conns.setdefault(user_id, set()).add(conn_id)
     
+    def unbind_user(self, conn_id: str) -> None:
+        with self._lock:
+            client = self._by_conn.get(conn_id)
+            if client is None:
+                return
+            for mapping, key in ((self._user_conns, client.user_id),
+                                 (self._room_conns, client.room_id)):
+                if key is not None and key in mapping:
+                    mapping[key].discard(conn_id)
+                    if not mapping[key]:
+                        del mapping[key]
+            client.user_id = None
+            client.room_id = None
+
     def bind_room(self, conn_id: str, room_id: int) -> None:
         with self._lock:
             client = self._by_conn.get(conn_id)
