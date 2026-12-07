@@ -1,39 +1,24 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+title Santa's Secret - Server and HTTPS Tunnel
 
-echo ==========================================
-echo       Santa's Secret - Windows Server
-echo ==========================================
+echo ================================================
+echo   SANTA'S SECRET - WINDOWS SERVER + NGROK
+echo ================================================
 echo.
-
 where py >nul 2>nul
 if errorlevel 1 (
-    echo ERROR: Python launcher was not found.
-    echo Install Python 3.10 or newer from https://www.python.org/downloads/windows/
-    echo During installation, enable the option to add Python to PATH.
+    echo ERROR: Python 3.10 or newer was not found.
+    echo Install it from https://www.python.org/downloads/windows/
+    echo Enable "Add Python to PATH" during installation.
     pause
     exit /b 1
 )
-
-py -3 builder.py
+py -3 builder.py --run
 if errorlevel 1 (
     echo.
-    echo Setup failed. Please review the error above.
-    pause
-    exit /b 1
-)
-
-echo.
-echo Starting Santa's Secret...
-echo Open http://localhost:8080 in your browser.
-echo Press Ctrl+C to stop the server.
-echo.
-"%~dp0.venv\Scripts\python.exe" "%~dp0main.py"
-
-if errorlevel 1 (
-    echo.
-    echo The server stopped with an error.
+    echo Santa's Secret could not start. Review the error above.
     pause
 )
 endlocal
