@@ -474,7 +474,7 @@ const socket = {
       state.user={id:m.user.id,name:m.user.display_name,username:m.user.username,organizer:false};
       state.rooms=m.rooms||[]; auth.enter(); store.save();
       this.cryptoReady=this.ensureIdentity(!!m.user.has_key).catch(e=>{toast("Encryption setup: "+e.message);throw e;});
-      if(state.rooms.length) this.request("GET_ROOM",{room_id:state.rooms[0].id}).catch(e=>toast(e.message));
+      if(state.rooms.length) this.request("GET_ROOM",{room_id:state.rooms[0].room_id}).catch(e=>toast(e.message));
       else if(state.wantsOrganizer) this.request("CREATE_ROOM",{name:state.event,budget:state.budget,currency:"KRW"})
         .then(()=>router.go("org")).catch(e=>toast(e.message));
       else {$("#joinRoomPanel").hidden=false;router.go("participants");$("#addMsg").textContent="Enter the invitation code from your organizer.";}
