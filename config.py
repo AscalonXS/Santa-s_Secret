@@ -1,4 +1,4 @@
+from pathlib import Path
 
-
-# SQLite database file, relative to the directory the server is started from.
-DB_PATH = "secretsanta.db"
+# Database location is independent of the current working directory.
+DB_PATH = str(Path(__file__).resolve().parent / "secretsanta.db")

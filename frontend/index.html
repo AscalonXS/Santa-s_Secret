@@ -300,6 +300,11 @@ h2 { margin: 0; font: 800 28px/1.1 var(--display); }
             <div class="stat"><b id="statReady">0</b><small>Wish list ready</small></div>
             <div class="stat"><b id="statDrawn">Not yet</b><small>Names drawn</small></div>
           </div>
+          <div id="roomInvitePanel" class="note" style="margin:14px 0">Room invitation code: <b id="roomCodeValue">—</b> <span class="sub">Share this code with participants.</span></div>
+          <div id="joinRoomPanel" class="add-row" hidden>
+            <div class="field square"><input id="joinRoomCode" maxlength="6" placeholder="6-character room code" autocomplete="off"></div>
+            <button class="btn small" id="joinRoomButton" type="button">Join Room</button>
+          </div>
           <div class="add-row">
             <div class="field square"><input id="newName" placeholder="Full name" autocomplete="off"></div>
             <div class="field square"><input id="newEmail" type="email" placeholder="Email address" autocomplete="off"></div>
@@ -381,11 +386,12 @@ h2 { margin: 0; font: 800 28px/1.1 var(--display); }
 </div>
 <div class="toast" id="toast" role="status"></div>
 
+<script src="/crypto.js"></script>
 <script>
 "use strict";
 /*CONFIG*/
 const CONFIG = {
-  WS_URL: null,                 // e.g. "wss://your-server/santa". null = built-in simulated server
+  WS_URL: `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws`,
   STORAGE_KEY: "secret-santa-v2",
   STEP: 5000
 };
@@ -419,58 +425,146 @@ const state = {
   revealed: false, pairs: null,
   channel: "santa",
   chats: { santa: [], recipient: [] },
-  people: [
-    { name: "Mina Park", email: "mina@email.com", ready: true },
-    { name: "Joon Lee",  email: "joon@email.com", ready: true },
-    { name: "Sora Kim",  email: "sora@email.com", ready: false },
-    { name: "User123",   email: "user123@email.com", ready: true }
-  ]
+  people: []
 };
 const store = {
   load() { try { return JSON.parse(localStorage.getItem(CONFIG.STORAGE_KEY) || "null"); } catch (e) { return null; } },
-  save() { try { localStorage.setItem(CONFIG.STORAGE_KEY, JSON.stringify(state)); } catch (e) {} },
+  save() {
+    try {
+      const snapshot={...state,chats:{santa:[],recipient:[]},assignment:null,revealed:false};
+      localStorage.setItem(CONFIG.STORAGE_KEY,JSON.stringify(snapshot));
+    } catch (e) {}
+  },
   clear() { try { localStorage.removeItem(CONFIG.STORAGE_KEY); } catch (e) {} }
 };
 
-/*SOCKET*/
-const QUICK = {
-  santa: ["I don’t know what gift to buy", "Any gift ideas?", "Budget tips?"],
-  recipient: ["What’s your favorite color?", "Do you like cute or practical gifts?", "Any hints?"]
-};
-const REPLIES = {
-  "I don’t know what gift to buy": "No worries! Tell me what they love and we’ll narrow it down. 🎄",
-  "Any gift ideas?": "Start with their wish list — books, skincare and cozy things are always safe. 🎁",
-  "Budget tips?": () => `Stay within ₩ ${money(state.budget)} and pick something thoughtful over expensive. 💝`,
-  "What’s your favorite color?": "Anything red or cozy-looking! ❤️",
-  "Do you like cute or practical gifts?": "A bit of both — cute but useful! 😄",
-  "Any hints?": "I love sweet treats and anything handmade. 🍪"
-};
-class MockSocket {                                   // same API surface as WebSocket
-  constructor() { this.readyState = 0; setTimeout(() => { this.readyState = 1; this.onopen?.(); }, 400); }
-  send(raw) {
-    const m = JSON.parse(raw);
-    if (m.type !== "chat") return;
-    let reply = REPLIES[m.text];
-    if (typeof reply === "function") reply = reply();
-    reply ||= m.channel === "santa" ? "Ho ho ho! Tell me more. 🎅" : "Haha, nice! Tell me more. 😊";
-    setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: "chat", channel: m.channel, text: reply, ts: Date.now() }) }), 900);
-  }
-}
+/*SOCKET — real backend WebSocket protocol*/
+let authPassword = "";
+let cryptoPrivateKey = null;
+const channelCryptoKeys = {};
 const socket = {
-  ws: null, queue: [],
+  ws:null, queue:[], pending:new Map(), nextId:1, authenticated:false,
   connect() {
-    if (this.ws && this.ws.readyState < 2) return;
-    this.status(false, "Connecting…");
-    try { this.ws = CONFIG.WS_URL ? new WebSocket(CONFIG.WS_URL) : new MockSocket(); } catch (e) { this.ws = new MockSocket(); }
-    this.ws.onopen = () => { this.status(true, CONFIG.WS_URL ? "Connected" : "Demo server"); while (this.queue.length) this.ws.send(JSON.stringify(this.queue.shift())); };
-    this.ws.onmessage = ev => {
-      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
-      if (m.type === "chat") { state.chats[m.channel].push({ me: false, text: m.text, ts: m.ts }); store.save(); if (router.current === "chat") chat.render(); }
+    if (this.ws && (this.ws.readyState===WebSocket.OPEN || this.ws.readyState===WebSocket.CONNECTING)) return;
+    this.status(false,"Connecting…");
+    this.ws=new WebSocket(CONFIG.WS_URL);
+    this.ws.onopen=()=>{
+      this.status(true,"Connected");
+      // Ask the user to log in after a page reload so the account password
+      // is available to unlock the encrypted private-key backup.
+      while(this.queue.length) this.ws.send(JSON.stringify(this.queue.shift()));
     };
-    this.ws.onclose = this.ws.onerror = () => this.status(false, "Disconnected");
+    this.ws.onmessage=ev=>{
+      let m; try{m=JSON.parse(ev.data)}catch(_){return}
+      if(m.req_id!=null && this.pending.has(String(m.req_id))){
+        const p=this.pending.get(String(m.req_id));
+        if(m.action==="ERROR"){clearTimeout(p.timer);this.pending.delete(String(m.req_id));p.reject(new Error(m.message||m.code));}
+        else if(["AUTH_OK","ROOM_STATE","PROFILE_OK","DRAW_OK","ASSIGNMENT","KEY_OK","KEY_BUNDLE","CHAT_ACK","LOGOUT_OK","SYNC_BATCH"].includes(m.action)){
+          clearTimeout(p.timer);this.pending.delete(String(m.req_id));p.resolve(m);
+        }
+      }
+      this.handle(m);
+    };
+    this.ws.onclose=()=>{this.status(false,"Disconnected");this.authenticated=false;};
+    this.ws.onerror=()=>this.status(false,"Connection error");
   },
-  send(obj) { if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj)); else { this.queue.push(obj); if (!this.ws) this.connect(); } },
-  status(ok, text) { $("#conn").textContent = (ok ? "● " : "○ ") + text; }
+  handle(m){
+    if(m.action==="AUTH_OK"){
+      this.authenticated=true;
+      state.user={id:m.user.id,name:m.user.display_name,username:m.user.username,organizer:false};
+      state.rooms=m.rooms||[]; auth.enter(); store.save();
+      this.cryptoReady=this.ensureIdentity(!!m.user.has_key).catch(e=>{toast("Encryption setup: "+e.message);throw e;});
+      if(state.rooms.length) this.request("GET_ROOM",{room_id:state.rooms[0].id}).catch(e=>toast(e.message));
+      else if(state.wantsOrganizer) this.request("CREATE_ROOM",{name:state.event,budget:state.budget,currency:"KRW"})
+        .then(()=>router.go("org")).catch(e=>toast(e.message));
+      else {$("#joinRoomPanel").hidden=false;router.go("participants");$("#addMsg").textContent="Enter the invitation code from your organizer.";}
+    } else if(m.action==="ROOM_STATE") this.applyRoom(m);
+    else if(m.action==="ASSIGNMENT"){
+      state.assignment=m;state.revealed=true;store.save();
+      Promise.resolve(this.cryptoReady).then(()=>this.prepareChannelKeys(m)).catch(e=>toast("Private chat key setup failed: "+e.message));
+      $("#revealTitle").textContent="You’re Secret Santa!";$("#revealSub").textContent="Your recipient is…";
+      $("#revealBody").replaceChildren(h("div",{className:"recipient",textContent:(m.recipient?.display_name||m.recipient_name||m.display_name||"Your recipient")+" ♡"}));
+    } else if(m.action==="SYNC_BATCH"){
+      (async()=>{
+        for(const item of (m.messages||[])){
+          if(item.action==="CHAT_MSG"){
+            try{
+              const ch=item.channel, role=ch==="TO_RECIPIENT"?"RECIPIENT":"SANTA";
+              const key=channelCryptoKeys[ch];
+              if(!key)continue;
+              const text=await SantaCrypto.decrypt(key,item.iv,item.ciphertext,state.assignment?.channels?.[ch],role);
+              const tab=ch==="TO_RECIPIENT"?"recipient":"santa";
+              state.chats[tab].push({me:!!item.mine,text,ts:item.ts?(item.ts>1e12?item.ts:item.ts*1000):Date.now()});
+            }catch(e){console.warn("Could not decrypt synchronized message",e);}
+          }else if(item.action==="GROUP_MSG"){
+            state.chats.santa.push({me:false,text:item.text,ts:item.ts?(item.ts>1e12?item.ts:item.ts*1000):Date.now()});
+          }
+        }
+        store.save();if(router.current==="chat")chat.render();
+      })();
+    } else if(m.action==="CHAT_MSG"){
+      (async()=>{
+        try{
+          const ch=m.channel,role=ch==="TO_RECIPIENT"?"RECIPIENT":"SANTA";
+          const key=channelCryptoKeys[ch],channelKey=state.assignment?.channels?.[ch];
+          if(!key||!channelKey)return;
+          const text=await SantaCrypto.decrypt(key,m.iv,m.ciphertext,channelKey,role);
+          const tab=ch==="TO_RECIPIENT"?"recipient":"santa";
+          state.chats[tab].push({me:false,text,ts:m.ts?(m.ts>1e12?m.ts:m.ts*1000):Date.now()});
+          store.save();if(router.current==="chat")chat.render();
+        }catch(e){console.warn("Could not decrypt incoming message",e);toast("Could not decrypt a message.");}
+      })();
+    } else if(m.action==="GROUP_MSG"){
+      state.chats.santa.push({me:!!m.mine,text:m.text,ts:m.ts?(m.ts>1e12?m.ts:m.ts*1000):Date.now()});
+      store.save();if(router.current==="chat")chat.render();
+    } else if(m.action==="ERROR") toast(m.message||m.code||"Server error");
+  },
+  async ensureIdentity(hasKey){
+    if(!window.SantaCrypto)throw new Error("Cryptography library did not load.");
+    if(hasKey){
+      const bundle=await this.request("KEY_FETCH");
+      cryptoPrivateKey=await SantaCrypto.unwrapPrivateKey(bundle.wrapped_privkey,authPassword);
+    }else{
+      const identity=await SantaCrypto.generateIdentity();
+      const wrapped=await SantaCrypto.wrapPrivateKey(identity.privateKey,authPassword);
+      await this.request("KEY_PUBLISH",{pubkey:identity.publicKeyB64,wrapped_privkey:wrapped});
+      cryptoPrivateKey=identity.privateKey;
+    }
+    authPassword="";
+    if(state.assignment)await this.prepareChannelKeys(state.assignment);
+  },
+  async prepareChannelKeys(a){
+    if(!cryptoPrivateKey||!a.channels)return;
+    channelCryptoKeys.TO_RECIPIENT=await SantaCrypto.deriveChannelKey(cryptoPrivateKey,a.recipient_pubkey,a.channels.TO_RECIPIENT);
+    channelCryptoKeys.TO_SANTA=await SantaCrypto.deriveChannelKey(cryptoPrivateKey,a.santa_pubkey,a.channels.TO_SANTA);
+  },
+  applyRoom(m){
+    state.roomId=m.room_id;state.roomCode=m.code;state.event=m.name;state.budget=m.budget;
+    state.isOrganizer=!!m.is_organizer;state.drawn=!!m.drawn;
+    if(state.user){state.user.organizer=state.isOrganizer;auth.enter();}
+    state.people=(m.members||[]).map(x=>({name:x.display_name,email:"",ready:!!x.has_profile,me:x.display_name===state.user?.name}));
+    if(!state.people.some(p=>p.me)&&state.user)state.people.unshift({name:state.user.name,email:"",ready:false,me:true});
+    $("#eventName").value=state.event;budget.render();people.render();store.save();
+    $("#roomCodeValue").textContent=state.roomCode||"—";$("#joinRoomPanel").hidden=true;
+    const sync=()=>this.request("SYNC",{room_id:state.roomId,cursors:{GROUP:0,TO_SANTA:0,TO_RECIPIENT:0}}).catch(()=>{});
+    if(state.drawn)this.request("GET_ASSIGNMENT",{room_id:state.roomId})
+      .then(a=>Promise.resolve(this.cryptoReady).then(()=>this.prepareChannelKeys(a)))
+      .catch(e=>toast(e.message)).finally(sync);
+    else sync();
+    router.go(state.isOrganizer?"org":"profile");
+  },
+  request(action,fields={}){
+    this.connect();
+    return new Promise((resolve,reject)=>{
+      const req_id=this.nextId++,key=String(req_id);
+      const timer=setTimeout(()=>{this.pending.delete(key);reject(new Error("Server request timed out"))},12000);
+      this.pending.set(key,{resolve,reject,timer});
+      const msg={v:1,action,req_id,...fields};
+      if(this.ws&&this.ws.readyState===WebSocket.OPEN)this.ws.send(JSON.stringify(msg));else this.queue.push(msg);
+    });
+  },
+  send(obj){return obj.action?this.request(obj.action,obj):Promise.reject(new Error("Unsupported legacy message"));},
+  status(ok,text){const el=$("#conn");if(el)el.textContent=(ok?"● ":"○ ")+text;}
 };
 
 /*router */
@@ -514,23 +608,35 @@ const auth = {
     $("#authAlt button").onclick = () => this.setMode(reg ? "login" : "register");
     $("#authMsg").textContent = "";
   },
-  submit() {
-    const name = $("#fullName").value.trim(), email = $("#email").value.trim(), pass = $("#password").value;
-    const err = t => $("#authMsg").textContent = t;
-    if (this.mode === "register" && !name) return err("Please enter your full name.");
-    if (!isEmail(email)) return err("Enter a valid email address.");
-    if (pass.length < 6) return err("Password must be at least 6 characters.");
-    state.user = { name: name || email.split("@")[0], email, organizer: this.mode === "register" ? $("#isOrganizer").checked : true };
-    this.enter(); store.save();
-    router.go(state.revealed ? "chat" : "profile");
+  async submit() {
+    const name=$("#fullName").value.trim(),email=$("#email").value.trim(),pass=$("#password").value;
+    const err=t=>$("#authMsg").textContent=t;
+    if(this.mode==="register"&&!name)return err("Please enter your full name.");
+    if(!isEmail(email))return err("Enter a valid email address.");
+    if(pass.length<8)return err("Password must be at least 8 characters.");
+    let username;
+    try{
+      const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(email.toLowerCase()));
+      const suffix=Array.from(new Uint8Array(digest).slice(0,4)).map(x=>x.toString(16).padStart(2,"0")).join("");
+      const prefix=email.split("@")[0].toLowerCase().replace(/[^a-z0-9_]/g,"_").slice(0,11)||"user";
+      username=(prefix+"_"+suffix).slice(0,20);
+    }catch(_){return err("Secure browser cryptography is unavailable. Open the app on localhost or HTTPS.");}
+    state.wantsOrganizer=this.mode==="register"?$("#isOrganizer").checked:false;
+    authPassword=pass;
+    $("#authSubmit").disabled=true;err("Connecting to server…");
+    try{await socket.request(this.mode==="register"?"REGISTER":"LOGIN",
+      this.mode==="register"?{username,password:pass,display_name:name}:{username,password:pass});}
+    catch(e){authPassword="";err(e.message);}
+    finally{$("#authSubmit").disabled=false;}
   },
   enter() {
     $("#navOut").hidden = true; $("#navIn").hidden = false;
-    const me = state.people.find(p => p.me);
-    if (me) { me.name = state.user.name; me.email = state.user.email; }
-    else state.people.unshift({ name: state.user.name, email: state.user.email, ready: !!state.wish, me: true });
+    // Membership is loaded from the backend ROOM_STATE response.
   },
-  logout() { store.clear(); location.reload(); }
+  async logout() {
+    try{if(socket.authenticated)await socket.request("LOGOUT");}catch(_){}
+    authPassword="";store.clear();location.reload();
+  }
 };
 $$("#navOut [data-mode]").forEach(b => b.onclick = () => auth.setMode(b.dataset.mode));
 $("#authSubmit").onclick = () => auth.submit();
@@ -557,7 +663,11 @@ const budget = {
     for (let v = state.min; v <= state.max; v += 10000)
       box.append(h("button", { type: "button", textContent: "₩ " + money(v), className: v === state.budget ? "is-on" : "", onclick: () => this.set(v) }));
   },
-  persist() { store.save(); socket.send({ type: "budget", budget: state.budget, min: state.min, max: state.max, event: state.event }); toast("Saved! Budget is ₩ " + money(state.budget)); }
+  persist() {
+    store.save();if(!state.roomId)return toast("Create or join a room first.");
+    socket.request("SET_BUDGET",{room_id:state.roomId,budget:state.budget})
+      .then(()=>toast("Budget saved!")).catch(e=>toast(e.message));
+  }
 };
 $$("[data-step]").forEach(b => b.onclick = () => budget.set(state.budget + b.dataset.step * CONFIG.STEP));
 $("#slider").oninput = e => budget.set(+e.target.value);
@@ -572,43 +682,38 @@ $("#saveOrg").onclick = () => {
 
 /*participants*/
 const people = {
-  sync() { state.pairs = null; store.save(); socket.send({ type: "participants", list: state.people }); this.render(); budget.render(); },
-  render() {
-    const box = $("#people"); box.innerHTML = "";
-    state.people.forEach((p, i) => {
-      const row = h("div", { className: "person" },
-        h("div", { className: "initials", textContent: initials(p.name) }),
-        h("div", { className: "who", textContent: p.name + (p.me ? " (you)" : "") }, h("small", { textContent: p.email })),
-        h("span", { className: "tag" + (p.ready ? "" : " pending"), textContent: p.ready ? "Wish list ready" : "Pending" }));
-      if (!p.me) row.append(h("button", { type: "button", className: "remove", textContent: "✕", title: "Remove " + p.name, onclick: () => { state.people.splice(i, 1); this.sync(); } }));
+  sync(){this.render();budget.render();},
+  render(){
+    const box=$("#people");if(!box)return;box.innerHTML="";
+    (state.people||[]).forEach(p=>{
+      const row=h("div",{className:"person"},
+        h("div",{className:"initials",textContent:initials(p.name)}),
+        h("div",{className:"who",textContent:p.name+(p.me?" (you)":"")},h("small",{textContent:p.ready?"Wish list ready":"Pending"})),
+        h("span",{className:"tag"+(p.ready?"":" pending"),textContent:p.ready?"Wish list ready":"Pending"}));
       box.append(row);
     });
-    const n = state.people.length;
-    $("#statTotal").textContent = n;
-    $("#statReady").textContent = state.people.filter(p => p.ready).length;
-    $("#statDrawn").textContent = state.pairs ? "Done ✓" : "Not yet";
-    $("#drawNote").textContent = n < 3 ? "Need at least 3 participants to draw." : state.pairs ? "Names drawn — everyone can open their gift!" : "Everyone gets one person to gift, and it stays secret.";
-    $("#draw").textContent = state.pairs ? "🎲 Draw Again" : "🎲 Draw Names";
-    $("#draw").disabled = n < 3;
+    const n=(state.people||[]).length;
+    $("#statTotal").textContent=n;$("#statReady").textContent=state.people.filter(p=>p.ready).length;
+    $("#statDrawn").textContent=state.drawn?"Done ✓":"Not yet";
+    $("#drawNote").textContent=!state.isOrganizer?"Only the organizer can draw names.":n<3?"Need at least 3 participants to draw.":state.drawn?"Names have been drawn.":"Share the room code so others can join.";
+    $("#draw").textContent=state.drawn?"Names drawn ✓":"🎲 Draw Names";
+    $("#draw").disabled=!state.isOrganizer||n<3||!!state.drawn;
+    $("#addPerson").parentElement.hidden=true;$("#newName").parentElement.hidden=true;$("#newEmail").parentElement.hidden=true;
+    $("#roomCodeValue").textContent=state.roomCode||"—";
   },
-  add() {
-    const name = $("#newName").value.trim(), email = $("#newEmail").value.trim(), msg = $("#addMsg");
-    if (!name) return msg.textContent = "Enter the participant’s name.";
-    if (!isEmail(email)) return msg.textContent = "Enter a valid email address.";
-    if (state.people.some(p => p.email.toLowerCase() === email.toLowerCase())) return msg.textContent = "That email is already on the list.";
-    msg.textContent = ""; $("#newName").value = ""; $("#newEmail").value = "";
-    state.people.push({ name, email, ready: false }); this.sync();
+  add(){toast("Participants join using the room invitation code.");},
+  async draw(){
+    if(!state.roomId)return toast("Create or join a room first.");
+    try{await socket.request("DRAW",{room_id:state.roomId});state.drawn=true;people.render();toast("Names drawn! 🎅");}
+    catch(e){toast(e.message);}
   },
-  draw() {                                           // Fisher–Yates, retry until nobody draws themselves
-    const P = state.people; let t;
-    do {
-      t = P.map(p => p.name);
-      for (let i = t.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [t[i], t[j]] = [t[j], t[i]]; }
-    } while (t.some((x, i) => x === P[i].name));
-    state.pairs = {}; P.forEach((p, i) => state.pairs[p.email] = t[i]);
-    store.save(); socket.send({ type: "draw", pairs: state.pairs }); this.render(); toast("Names drawn! 🎅");
-  },
-  target() { const me = state.people.find(p => p.me); return (state.pairs && me && state.pairs[me.email]) || "User123"; }
+  target(){return state.assignment?.recipient_name||"Your recipient";}
+};
+$("#joinRoomButton").onclick=async()=>{
+  const code=$("#joinRoomCode").value.trim().toUpperCase();
+  if(!/^[A-HJ-NP-Z2-9]{6}$/.test(code)){ $("#addMsg").textContent="Enter a valid 6-character room code.";return; }
+  try{await socket.request("JOIN_ROOM",{code});router.go("profile");}
+  catch(e){$("#addMsg").textContent=e.message;}
 };
 $("#addPerson").onclick = () => people.add();
 $("#draw").onclick = () => people.draw();
@@ -625,8 +730,12 @@ const profile = {
     if (!state.wish) return $("#profileMsg").textContent = "Add at least one thing you’d love.";
     $("#profileMsg").textContent = "";
     const me = state.people.find(p => p.me); if (me) me.ready = true;
-    store.save(); socket.send({ type: "profile", gender: state.gender, wish: state.wish, wishNot: state.wishNot });
-    toast("Profile saved ✨"); router.go("reveal");
+    store.save();
+    if(!state.roomId){$("#profileMsg").textContent="Join a room before saving your profile.";return;}
+    const toList=v=>v.split(/[,;\\n]/).map(x=>x.trim()).filter(Boolean).slice(0,10);
+    socket.request("SET_PROFILE",{room_id:state.roomId,gender:state.gender.toLowerCase()==="prefer not to say"?"unspecified":state.gender.toLowerCase(),wishlist:toList(state.wish),wishnot:toList(state.wishNot)})
+      .then(()=>{toast("Profile saved ✨");router.go("reveal");})
+      .catch(e=>$("#profileMsg").textContent=e.message);
   }
 };
 $$("#gender button").forEach(b => b.onclick = () => { state.gender = b.dataset.v; profile.render(); });
@@ -634,13 +743,17 @@ $$("#gender button").forEach(b => b.onclick = () => { state.gender = b.dataset.v
 $("#saveProfile").onclick = () => profile.save();
 
 /*reveal*/
-$("#openGift").onclick = () => {
-  $("#revealTitle").textContent = "You’re Secret Santa!";
-  $("#revealSub").textContent = "Your recipient is…";
-  $("#revealBody").replaceChildren(
-    h("div", { className: "recipient", textContent: people.target() + " ♡" }),
-    h("p", { className: "sub", style: "color:var(--ink);margin:12px 0 16px", textContent: `Make their holiday special! ✨ Budget: ₩ ${money(state.budget)}` }),
-    h("button", { className: "btn", textContent: "Got it!", onclick: () => { state.revealed = true; store.save(); router.go("chat"); } }));
+$("#openGift").onclick = async () => {
+  if(!state.roomId)return toast("Join a room first.");
+  try{
+    const a=await socket.request("GET_ASSIGNMENT",{room_id:state.roomId});
+    state.assignment=a;state.revealed=true;store.save();
+    $("#revealTitle").textContent="You’re Secret Santa!";$("#revealSub").textContent="Your recipient is…";
+    $("#revealBody").replaceChildren(
+      h("div",{className:"recipient",textContent:(a.recipient?.display_name||a.recipient_name||a.display_name||"Your recipient")+" ♡"}),
+      h("p",{className:"sub",style:"color:var(--ink);margin:12px 0 16px",textContent:`Make their holiday special! ✨ Budget: ₩ ${money(state.budget)}`}),
+      h("button",{className:"btn",textContent:"Got it!",onclick:()=>router.go("chat")}));
+  }catch(e){toast(e.message);}
 };
 
 /*chat*/
@@ -648,8 +761,18 @@ const chat = {
   say(text) {
     const ts = Date.now();
     state.chats[state.channel].push({ me: true, text, ts });
-    socket.send({ type: "chat", channel: state.channel, text, ts });
-    store.save(); this.render();
+    store.save();this.render();
+    if(!state.roomId)return toast("Join a room before chatting.");
+    const channel=state.channel==="recipient"?"TO_RECIPIENT":"TO_SANTA";
+    const role=state.channel==="recipient"?"SANTA":"RECIPIENT";
+    const key=channelCryptoKeys[channel],channelKey=state.assignment?.channels?.[channel];
+    if(!key||!channelKey)return toast("Private chat becomes available after the draw and key setup.");
+    (async()=>{
+      try{
+        const encrypted=await SantaCrypto.encrypt(key,text,channelKey,role);
+        await socket.request("CHAT_SEND",{room_id:state.roomId,channel,client_msg_id:(crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random().toString(16).slice(2)),iv:encrypted.iv,ciphertext:encrypted.ciphertext});
+      }catch(e){toast(e.message);}
+    })();
   },
   render() {
     const ch = state.channel, pic = ch === "santa" ? "santa" : "gift";
@@ -710,7 +833,11 @@ $("#composer").onsubmit = e => { e.preventDefault(); const v = $("#chatInput").v
 (function init() {
   const saved = store.load();
   if (saved) Object.assign(state, saved);
-  state.user = null;                                 
+  state.user = null;
+  // Never retain decrypted chat text or the Secret Santa assignment in browser storage.
+  state.chats = { santa: [], recipient: [] }; state.assignment = null; state.revealed = false;
+  state.people = []; state.roomId = null; state.roomCode = null; state.isOrganizer = false; state.drawn = false; state.rooms = [];
+  store.save(); // overwrite any legacy demo data that may contain plaintext messages or fake members
   const now = Date.now();
   if (!state.chats.santa.length) state.chats.santa.push({ me: false, text: "Hello! I’m Santa! 🎅 How can I help you today?", ts: now });
   if (!state.chats.recipient.length) state.chats.recipient.push({ me: false, text: "Hi! 👋 Let’s chat and share some hints about your wishlist!", ts: now });

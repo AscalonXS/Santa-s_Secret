@@ -14,7 +14,8 @@ except ImportError:
 MAX_HEADER_BYTES = 16384 # http header limits
 RECV_CHUNK_SIZE= 4096 # reading from TCP 4 Kb
 BASE_DIR = Path(__file__).resolve().parent
-CLIENT_DIR = (BASE_DIR / "client").resolve()
+CLIENT_DIR = (BASE_DIR / "frontend").resolve()
+CRYPTO_FILE = (BASE_DIR / "client" / "crypto.js").resolve()
 
 CONTENT_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8", 
@@ -126,6 +127,8 @@ def _resolve_static_file(url_path: str) -> Path | None:
         rel_path = Path(stripped)
     if ".." in rel_path.parts:
         return None
+    if decoded == "/crypto.js":
+        return CRYPTO_FILE if CRYPTO_FILE.is_file() else None
     target = (CLIENT_DIR / rel_path).resolve()
     if target == CLIENT_DIR or CLIENT_DIR not in target.parents:
         return None
@@ -145,7 +148,7 @@ def _serve_static(sock: socket.socket, url_path: str, include_body: bool) -> Non
     extra: dict[str, str] | None = None
     if ext == ".html":
         extra= {
-            "Content-Security-Policy": "default-src 'self'; connect-src 'self' ws://localhost:8080"
+            "Content-Security-Policy": "default-src 'self'; connect-src 'self' ws: wss:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data:"
         }      
     _send_http_response(
         sock,
