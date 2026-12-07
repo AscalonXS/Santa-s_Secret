@@ -438,6 +438,11 @@ const store = {
   clear() { try { localStorage.removeItem(CONFIG.STORAGE_KEY); } catch (e) {} }
 };
 
+const QUICK = {
+  santa: ["I don’t know what gift to buy", "Any gift ideas?", "Budget tips?"],
+  recipient: ["What’s your favorite color?", "Do you like cute or practical gifts?", "Any hints?"]
+};
+
 /*SOCKET — real backend WebSocket protocol*/
 let authPassword = "";
 let cryptoPrivateKey = null;
@@ -480,16 +485,18 @@ const socket = {
       else {$("#joinRoomPanel").hidden=false;router.go("participants");$("#addMsg").textContent="Enter the invitation code from your organizer.";}
     } else if(m.action==="ROOM_STATE") this.applyRoom(m);
     else if(m.action==="ASSIGNMENT"){
-      state.assignment=m;state.revealed=true;store.save();
+      state.assignment=m;state.drawn=true;store.save();people.render();
       Promise.resolve(this.cryptoReady).then(()=>this.prepareChannelKeys(m)).catch(e=>toast("Private chat key setup failed: "+e.message));
-      $("#revealTitle").textContent="You’re Secret Santa!";$("#revealSub").textContent="Your recipient is…";
-      $("#revealBody").replaceChildren(h("div",{className:"recipient",textContent:(m.recipient?.display_name||m.recipient_name||m.display_name||"Your recipient")+" ♡"}));
+      // The recipient stays hidden until the user clicks "Open Your Gift".
+      if(m.req_id==null)toast("Names drawn! Open your gift 🎁");
     } else if(m.action==="SYNC_BATCH"){
       (async()=>{
         for(const item of (m.messages||[])){
           if(item.action==="CHAT_MSG"){
             try{
-              const ch=item.channel, role=ch==="TO_RECIPIENT"?"RECIPIENT":"SANTA";
+              const ch=item.channel;
+              // The role is the sender's: history also contains our own messages.
+              const role=(ch==="TO_RECIPIENT")===!!item.mine?"SANTA":"RECIPIENT";
               const key=channelCryptoKeys[ch];
               if(!key)continue;
               const text=await SantaCrypto.decrypt(key,item.iv,item.ciphertext,state.assignment?.channels?.[ch],role);
@@ -539,13 +546,19 @@ const socket = {
     channelCryptoKeys.TO_SANTA=await SantaCrypto.deriveChannelKey(cryptoPrivateKey,a.santa_pubkey,a.channels.TO_SANTA);
   },
   applyRoom(m){
-    state.roomId=m.room_id;state.roomCode=m.code;state.event=m.name;state.budget=m.budget;
+    // ROOM_STATE is also pushed whenever someone joins or the room changes.
+    // Only the first one for a room may change page or load message history.
+    const firstLoad=state.roomId!==m.room_id;
+    state.roomId=m.room_id;state.roomCode=m.code;
     state.isOrganizer=!!m.is_organizer;state.drawn=!!m.drawn;
+    // Later updates must not overwrite what the organizer is currently editing.
+    if(firstLoad||!state.isOrganizer){state.event=m.name;state.budget=m.budget;$("#eventName").value=state.event;}
     if(state.user){state.user.organizer=state.isOrganizer;auth.enter();}
     state.people=(m.members||[]).map(x=>({name:x.display_name,email:"",ready:!!x.has_profile,me:x.display_name===state.user?.name}));
     if(!state.people.some(p=>p.me)&&state.user)state.people.unshift({name:state.user.name,email:"",ready:false,me:true});
-    $("#eventName").value=state.event;budget.render();people.render();store.save();
+    budget.render();people.render();store.save();
     $("#roomCodeValue").textContent=state.roomCode||"—";$("#joinRoomPanel").hidden=true;
+    if(!firstLoad)return;
     const sync=()=>this.request("SYNC",{room_id:state.roomId,cursors:{GROUP:0,TO_SANTA:0,TO_RECIPIENT:0}}).catch(()=>{});
     if(state.drawn)this.request("GET_ASSIGNMENT",{room_id:state.roomId})
       .then(a=>Promise.resolve(this.cryptoReady).then(()=>this.prepareChannelKeys(a)))
@@ -732,7 +745,7 @@ const profile = {
     const me = state.people.find(p => p.me); if (me) me.ready = true;
     store.save();
     if(!state.roomId){$("#profileMsg").textContent="Join a room before saving your profile.";return;}
-    const toList=v=>v.split(/[,;\\n]/).map(x=>x.trim()).filter(Boolean).slice(0,10);
+    const toList=v=>v.split(/[,;\n]/).map(x=>x.trim()).filter(Boolean).slice(0,10);
     socket.request("SET_PROFILE",{room_id:state.roomId,gender:state.gender.toLowerCase()==="prefer not to say"?"unspecified":state.gender.toLowerCase(),wishlist:toList(state.wish),wishnot:toList(state.wishNot)})
       .then(()=>{toast("Profile saved ✨");router.go("reveal");})
       .catch(e=>$("#profileMsg").textContent=e.message);
@@ -750,7 +763,9 @@ $("#openGift").onclick = async () => {
     state.assignment=a;state.revealed=true;store.save();
     $("#revealTitle").textContent="You’re Secret Santa!";$("#revealSub").textContent="Your recipient is…";
     $("#revealBody").replaceChildren(
-      h("div",{className:"recipient",textContent:(a.recipient?.display_name||a.recipient_name||a.display_name||"Your recipient")+" ♡"}),
+      h("div",{className:"recipient",textContent:(a.recipient?.display_name||"Your recipient")+" ♡"}),
+      h("p",{className:"sub",textContent:"❤️ Wish list: "+(a.recipient?.wishlist?.join(", ")||"Nothing added yet")}),
+      h("p",{className:"sub",textContent:"🚫 Wish-not list: "+(a.recipient?.wishnot?.join(", ")||"Nothing added")}),
       h("p",{className:"sub",style:"color:var(--ink);margin:12px 0 16px",textContent:`Make their holiday special! ✨ Budget: ₩ ${money(state.budget)}`}),
       h("button",{className:"btn",textContent:"Got it!",onclick:()=>router.go("chat")}));
   }catch(e){toast(e.message);}
@@ -759,14 +774,13 @@ $("#openGift").onclick = async () => {
 /*chat*/
 const chat = {
   say(text) {
-    const ts = Date.now();
-    state.chats[state.channel].push({ me: true, text, ts });
-    store.save();this.render();
     if(!state.roomId)return toast("Join a room before chatting.");
     const channel=state.channel==="recipient"?"TO_RECIPIENT":"TO_SANTA";
     const role=state.channel==="recipient"?"SANTA":"RECIPIENT";
     const key=channelCryptoKeys[channel],channelKey=state.assignment?.channels?.[channel];
     if(!key||!channelKey)return toast("Private chat becomes available after the draw and key setup.");
+    state.chats[state.channel].push({ me: true, text, ts: Date.now() });
+    store.save();this.render();
     (async()=>{
       try{
         const encrypted=await SantaCrypto.encrypt(key,text,channelKey,role);

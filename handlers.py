@@ -413,13 +413,17 @@ def _reply_room_state(conn_id: str, req_id, room_id: int, user_id: int,
     members = db.room_members(room_id)
     _reply(conn_id, req_id, "ROOM_STATE", **_room_state(room, user_id, members))
     if push_others:
-        for m in members:
-            if m["user_id"] != user_id:
-                _push_user(m["user_id"], {
-                    "v": PROTOCOL_VERSION, "action": "ROOM_STATE",
-                    "req_id": None,
-                    **_room_state(room, m["user_id"], members),
-                })
+        _push_room_state(room, members, user_id)
+
+
+def _push_room_state(room: dict, members: list[dict], except_id: int) -> None:
+    for m in members:
+        if m["user_id"] != except_id:
+            _push_user(m["user_id"], {
+                "v": PROTOCOL_VERSION, "action": "ROOM_STATE",
+                "req_id": None,
+                **_room_state(room, m["user_id"], members),
+            })
 
 
 def _require_member(room_id: int, user_id: int) -> dict:
@@ -491,6 +495,9 @@ def _handle_set_profile(user_id, conn_id, req_id, args, msg) -> None:
     db.set_profile(args["room_id"], user_id, args["gender"],
                    args["wishlist"], args["wishnot"])
     _reply(conn_id, req_id, "PROFILE_OK", room_id=args["room_id"])
+    # Re-read the room: a draw may have finished while the profile was saved.
+    room = db.get_room(args["room_id"])
+    _push_room_state(room, db.room_members(args["room_id"]), user_id)
 
 
 def _check_rate_limit(user_id: int) -> None:
