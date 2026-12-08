@@ -1,4 +1,3 @@
-"""Check/install project dependencies, prepare ngrok, then run the app + HTTPS tunnel."""
 from __future__ import annotations
 import getpass, importlib.util, json, os, platform, shutil, subprocess, sys, time, urllib.error, urllib.request, venv, zipfile
 from pathlib import Path
