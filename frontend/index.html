@@ -402,6 +402,7 @@ const CONFIG = {
 const $  = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const money = n => n.toLocaleString("en-US");
+const toMs = ts => { if (!ts) return Date.now(); if (typeof ts === "number") return ts > 1e12 ? ts : ts * 1000; const t = Date.parse(ts); return isNaN(t) ? Date.now() : t; };
 const digits = v => parseInt(String(v).replace(/\D/g, ""), 10) || 0;
 const isEmail = v => /^\S+@\S+\.\S+$/.test(v);
 const initials = n => n.trim().split(/\s+/).map(w => w[0]).slice(0, 2).join("").toUpperCase();
@@ -501,10 +502,10 @@ const socket = {
               if(!key)continue;
               const text=await SantaCrypto.decrypt(key,item.iv,item.ciphertext,state.assignment?.channels?.[ch],role);
               const tab=ch==="TO_RECIPIENT"?"recipient":"santa";
-              state.chats[tab].push({me:!!item.mine,text,ts:item.ts?(item.ts>1e12?item.ts:item.ts*1000):Date.now()});
+              state.chats[tab].push({me:!!item.mine,text,ts:toMs(item.ts)});
             }catch(e){console.warn("Could not decrypt synchronized message",e);}
           }else if(item.action==="GROUP_MSG"){
-            state.chats.santa.push({me:false,text:item.text,ts:item.ts?(item.ts>1e12?item.ts:item.ts*1000):Date.now()});
+            state.chats.santa.push({me:false,text:item.text,ts:toMs(item.ts)});
           }
         }
         store.save();if(router.current==="chat")chat.render();
@@ -517,12 +518,12 @@ const socket = {
           if(!key||!channelKey)return;
           const text=await SantaCrypto.decrypt(key,m.iv,m.ciphertext,channelKey,role);
           const tab=ch==="TO_RECIPIENT"?"recipient":"santa";
-          state.chats[tab].push({me:false,text,ts:m.ts?(m.ts>1e12?m.ts:m.ts*1000):Date.now()});
+          state.chats[tab].push({me:false,text,ts:toMs(m.ts)});
           store.save();if(router.current==="chat")chat.render();
         }catch(e){console.warn("Could not decrypt incoming message",e);toast("Could not decrypt a message.");}
       })();
     } else if(m.action==="GROUP_MSG"){
-      state.chats.santa.push({me:!!m.mine,text:m.text,ts:m.ts?(m.ts>1e12?m.ts:m.ts*1000):Date.now()});
+      state.chats.santa.push({me:!!m.mine,text:m.text,ts:toMs(m.ts)});
       store.save();if(router.current==="chat")chat.render();
     } else if(m.action==="ERROR") toast(m.message||m.code||"Server error");
   },
