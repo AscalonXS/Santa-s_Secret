@@ -18,11 +18,6 @@ def _load_module(*names: str) -> Any:
 
 
 def handle_sync(user_id: int, conn_id: str, msg: dict) -> None:
-    """Send ordered SYNC_BATCH messages for channels the user may read.
-
-    C's dispatcher forwards the parsed SYNC object unchanged. All responses
-    are sent through the registry, as required by CONTRACT.md section 2.2.
-    """
     req_id = msg.get("req_id")
     room_id = msg.get("room_id")
     cursors = msg.get("cursors")
@@ -48,8 +43,7 @@ def handle_sync(user_id: int, conn_id: str, msg: dict) -> None:
             channel_key = item.get("channel_key")
             if channel in CHANNELS and isinstance(channel_key, str):
                 allowed_by_channel[channel] = channel_key
-
-        # Never trust client-provided channel names as authorization.
+                
         for channel, channel_key in allowed_by_channel.items():
             after_seq = clean_cursors.get(channel, 0)
             while True:
@@ -60,7 +54,6 @@ def handle_sync(user_id: int, conn_id: str, msg: dict) -> None:
                 for row in rows:
                     seq = row["seq"]
                     if channel == "GROUP":
-                        # sender_name is intentionally resolved by C's DB helper if supplied.
                         item = {
                             "action": "GROUP_MSG", "channel": "GROUP", "seq": seq,
                             "sender_name": row.get("sender_name", ""),
@@ -100,5 +93,4 @@ def _send_error(conn_id: str, req_id: Any, code: str, message: str) -> None:
             "code": code, "message": message,
         })
     except Exception:
-        # The transport must not crash if the connection has already gone away.
         pass
